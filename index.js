@@ -3,6 +3,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import https from 'https';
 import http from 'http';
+import axios from 'axios';
 import { Bot, InputFile, Keyboard, InlineKeyboard } from 'grammy';
 import { config, validateConfig } from './config.js';
 import { processAudioWithGemini, processTextWithGemini, generateSpeech } from './ai.js';
@@ -22,6 +23,15 @@ server.listen(PORT, () => {
   console.log(`🌍 Health-check serveri ${PORT}-portda ishga tushdi.`);
 });
 
+// Render serveri uxlab qolmasligi va bot qotmasligi uchun har 10 daqiqada uyg'otib turish (Keep-Alive)
+const RENDER_APP_URL = 'https://jfme-bot.onrender.com';
+setInterval(async () => {
+  try {
+    await axios.get(RENDER_APP_URL, { timeout: 10000 });
+    console.log('⏰ Keep-Alive: Render serveri uyg\'oq saqlanmoqda.');
+  } catch (e) {}
+}, 10 * 60 * 1000);
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const tempDir = path.join(__dirname, 'temp');
@@ -36,13 +46,13 @@ if (missingEnv.length > 0) {
   console.warn(`\n⚠️ DIQQAT: .env faylida quyidagi kalitlar topilmadi: ${missingEnv.join(', ')}`);
 }
 
-// YAGONA VA MUTLAQ ADMIN (@kabilovkh)
-const SOLE_ADMIN_ID = '8625067569';
-const SOLE_ADMIN_USERNAME = 'kabilovkh';
+// MUTLAQ VA YAGONA ADMINLAR (@kabilovkh va @Ubkh1181)
+const ADMIN_IDS = ['8625067569', '8792107785'];
+const ADMIN_USERNAMES = ['kabilovkh', 'ubkh1181'];
 
 function isOwnerAdmin(userId, username) {
-  if (String(userId) === SOLE_ADMIN_ID) return true;
-  if (username && username.toLowerCase() === SOLE_ADMIN_USERNAME) return true;
+  if (userId && ADMIN_IDS.includes(String(userId))) return true;
+  if (username && ADMIN_USERNAMES.includes(username.toLowerCase())) return true;
   return false;
 }
 
@@ -71,11 +81,12 @@ function getSession(userId) {
   return userSessions.get(userId);
 }
 
-// 👑 Ega / Admin menyusi (Faqat @kabilovkh uchun)
+// 👑 Ega / Admin menyusi
 const adminMenu = new Keyboard()
   .text('🎙️ Ovozli suhbat').text('🕌 Namoz vaqtlari').row()
   .text('📊 A\'zolar hisoboti').text('⏳ Ruxsat kutilayotganlar').row()
-  .text('🔄 Tarixni tozalash').text('ℹ️ Yordam')
+  .text('🚫 A\'zoni chiqarish').text('🔄 Tarixni tozalash').row()
+  .text('ℹ️ Yordam')
   .resized();
 
 // 👤 Oddiy tasdiqlangan foydalanuvchilar menyusi
@@ -103,29 +114,35 @@ function downloadFile(url, destPath) {
 }
 
 /**
- * Faqat yagona Adminga (@kabilovkh) suhbatlarni ko'rsatish
+ * Adminlarga suhbatlarni ko'rsatish
  */
 async function notifyAdminAboutChat(user, userMessage, aiResponse, isVoice = false) {
   if (isOwnerAdmin(user.id, user.username)) return; // Admin o'z suhbatini o'ziga yubormaydi
 
   const typeIcon = isVoice ? '🎙️ Ovozli xabar' : '💬 Matnli xabar';
+  const uName = user.username ? `@${user.username}` : "yo'q";
   const monitorText = 
-`👁️ **[JONLI SUHBAT KUZATUVI]**
-👤 **Foydalanuvchi:** ${user.first_name || ''} ${user.last_name || ''}
-🔗 **Username:** ${user.username ? '@' + user.username : 'yo\'q'}
-🆔 **ID:** \`${user.id}\`
-📌 **Turi:** ${typeIcon}
+`👁️ <b>[JONLI SUHBAT KUZATUVI]</b>
+👤 <b>Foydalanuvchi:</b> ${user.first_name || ''} ${user.last_name || ''} (${uName})
+🆔 <b>ID:</b> <code>${user.id}</code>
+📌 <b>Turi:</b> ${typeIcon}
 
-🗣️ **Uning gapi:**
-"${userMessage}"
+🗣️ <b>Uning gapi:</b>
+${userMessage}
 
-🤖 **AI javobi:**
-"${aiResponse}"`;
+🤖 <b>AI javobi:</b>
+${aiResponse?.slice(0, 600) || ''}`;
 
-  try {
-    await bot.api.sendMessage(SOLE_ADMIN_ID, monitorText, { parse_mode: 'Markdown' });
-  } catch (e) {
-    console.error('Adminga kuzatuv xabarini yuborishda xatolik:', e.message);
+  const inlineKeyboard = new InlineKeyboard()
+    .text(`🚫 Botdan chiqarish`, `kick_${user.id}`);
+
+  for (const aId of ADMIN_IDS) {
+    try {
+      await bot.api.sendMessage(aId, monitorText, {
+        parse_mode: 'HTML',
+        reply_markup: inlineKeyboard,
+      });
+    } catch (e) {}
   }
 }
 
@@ -136,55 +153,52 @@ async function checkUserAccess(ctx) {
   const userId = ctx.from.id;
   const username = ctx.from.username;
 
-  // Agar foydalanuvchi yagona Admin (@kabilovkh) bo'lsa - har doim 100% ruxsat
+  // Agar foydalanuvchi Admin bo'lsa - har doim 100% ruxsat
   if (isOwnerAdmin(userId, username)) {
     return true;
   }
 
-  // Ro'yxatdan o'tganligini tekshirish
   const existingUser = storage.getUser(userId);
 
   if (!existingUser) {
     // Yangi foydalanuvchini pending qilib ro'yxatga olish
     storage.registerUser(ctx.from);
 
-    // Foydalanuvchiga ogohlantirish
     await ctx.reply(
-      `⏳ **Assalomu alaykum, ${ctx.from.first_name || 'do\'stim'}!**\n\n` +
-      `Sizning arizangiz bot egasiga (@kabilovkh) yuborildi.\n` +
+      `⏳ <b>Assalomu alaykum, ${ctx.from.first_name || 'do\'stim'}!</b>\n\n` +
+      `Sizning arizangiz bot egasiga yuborildi.\n` +
       `Admin tasdiqlaganidan so'ng bot siz bilan ovozli suhbatni boshlaydi. Iltimos, kuting...`,
-      { parse_mode: 'Markdown' }
+      { parse_mode: 'HTML' }
     );
 
-    // Faqat yagona Adminga tasdiqlash tugmalari bilan xabar
     const inlineKeyboard = new InlineKeyboard()
       .text('✅ Ruxsat berish', `approve_${userId}`)
       .text('❌ Rad etish', `reject_${userId}`);
 
     const requestText = 
-`🔔 **Yangi a'zo qo'shildi! Ruxsat so'ramoqda:**\n\n` +
-`👤 **Ismi:** ${ctx.from.first_name || ''} ${ctx.from.last_name || ''}\n` +
-`🔗 **Username:** ${username ? '@' + username : 'yo\'q'}\n` +
-`🆔 **ID:** \`${userId}\``;
+`🔔 <b>Yangi a'zo qo'shildi! Ruxsat so'ramoqda:</b>\n\n` +
+`👤 <b>Ismi:</b> ${ctx.from.first_name || ''} ${ctx.from.last_name || ''}\n` +
+`🔗 <b>Username:</b> ${username ? '@' + username : 'yo\'q'}\n` +
+`🆔 <b>ID:</b> <code>${userId}</code>`;
 
-    try {
-      await bot.api.sendMessage(SOLE_ADMIN_ID, requestText, {
-        parse_mode: 'Markdown',
-        reply_markup: inlineKeyboard,
-      });
-    } catch (err) {
-      console.error('Adminga so\'rov yuborishda xatolik:', err.message);
+    for (const aId of ADMIN_IDS) {
+      try {
+        await bot.api.sendMessage(aId, requestText, {
+          parse_mode: 'HTML',
+          reply_markup: inlineKeyboard,
+        });
+      } catch (err) {}
     }
     return false;
   }
 
-  if (existingUser.status === 'pending') {
-    await ctx.reply("⏳ Arizangiz hali admin (@kabilovkh) tomonidan ko'rib chiqilmoqda. Iltimos, kuting...");
+  if (existingUser.status === 'banned' || existingUser.status === 'rejected') {
+    await ctx.reply("❌ Siz ushbu botdan administrator tomonidan chiqarib yuborilgansiz va botdan foydalana olmaysiz.");
     return false;
   }
 
-  if (existingUser.status === 'rejected') {
-    await ctx.reply("❌ Afsuski, sizga ushbu botdan foydalanish uchun ruxsat berilmagan.");
+  if (existingUser.status === 'pending') {
+    await ctx.reply("⏳ Arizangiz hali admin tomonidan ko'rib chiqilmoqda. Iltimos, kuting...");
     return false;
   }
 
@@ -194,7 +208,7 @@ async function checkUserAccess(ctx) {
 // Admin uchun foydalanuvchilarni tasdiqlash (Callback Query)
 bot.callbackQuery(/^approve_(\d+)$/, async (ctx) => {
   if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) {
-    await ctx.answerCallbackQuery({ text: "Siz admin emassiz! Faqat @kabilovkh tasdiqlay oladi.", show_alert: true });
+    await ctx.answerCallbackQuery({ text: "Siz admin emassiz!", show_alert: true });
     return;
   }
 
@@ -202,21 +216,18 @@ bot.callbackQuery(/^approve_(\d+)$/, async (ctx) => {
   const user = storage.approveUser(targetUserId);
 
   await ctx.editMessageText(
-    `✅ **Ruxsat berildi!**\n👤 Ismi: ${user?.firstName || targetUserId}\n🆔 ID: \`${targetUserId}\``,
-    { parse_mode: 'Markdown' }
+    `✅ <b>Ruxsat berildi!</b>\n👤 Ismi: ${user?.firstName || targetUserId}\n🆔 ID: <code>${targetUserId}</code>`,
+    { parse_mode: 'HTML' }
   );
   await ctx.answerCallbackQuery({ text: "Foydalanuvchiga ruxsat berildi!" });
 
-  // Foydalanuvchiga tasdiq xabarini yuborish
   try {
     await bot.api.sendMessage(
       targetUserId,
-      `🎉 **Arizangiz tasdiqlandi!**\n\nAdmin sizga botdan foydalanishga ruxsat berdi. Endi bemalol mikrofon tugmasini bosib ovozli xabar yuborishingiz mumkin! 👇`,
-      { reply_markup: userMenu }
+      `🎉 <b>Arizangiz tasdiqlandi!</b>\n\nAdmin sizga botdan foydalanishga ruxsat berdi. Endi bemalol mikrofon tugmasini bosib ovozli xabar yuborishingiz mumkin! 👇`,
+      { reply_markup: userMenu, parse_mode: 'HTML' }
     );
-  } catch (e) {
-    console.error('Foydalanuvchiga xabar jo\'natib bo\'lmadi:', e.message);
-  }
+  } catch (e) {}
 });
 
 // Admin uchun foydalanuvchini rad etish
@@ -230,8 +241,8 @@ bot.callbackQuery(/^reject_(\d+)$/, async (ctx) => {
   const user = storage.rejectUser(targetUserId);
 
   await ctx.editMessageText(
-    `❌ **Foydalanuvchi rad etildi!**\n👤 Ismi: ${user?.firstName || targetUserId}\n🆔 ID: \`${targetUserId}\``,
-    { parse_mode: 'Markdown' }
+    `❌ <b>Foydalanuvchi rad etildi!</b>\n👤 Ismi: ${user?.firstName || targetUserId}\n🆔 ID: <code>${targetUserId}</code>`,
+    { parse_mode: 'HTML' }
   );
   await ctx.answerCallbackQuery({ text: "Rad etildi!" });
 
@@ -240,38 +251,72 @@ bot.callbackQuery(/^reject_(\d+)$/, async (ctx) => {
   } catch (e) {}
 });
 
-// 📊 A'zolar hisoboti va statistika (Faqat @kabilovkh uchun)
-async function sendStatsReport(ctx) {
-  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) return;
+// A'zoni botdan chiqarish (kick) callback
+bot.callbackQuery(/^kick_(\d+)$/, async (ctx) => {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) {
+    return ctx.answerCallbackQuery({ text: "Ruxsat yo'q!", show_alert: true });
+  }
 
-  const stats = storage.getStats(SOLE_ADMIN_ID);
+  const targetUserId = ctx.match[1];
+  if (ADMIN_IDS.includes(targetUserId)) {
+    return ctx.answerCallbackQuery({ text: "Adminni botdan chiqarib bo'lmaydi!", show_alert: true });
+  }
+
+  const user = storage.banUser(targetUserId);
+  await ctx.answerCallbackQuery({ text: "Foydalanuvchi botdan chiqarildi!" });
+
+  await ctx.reply(
+    `🚫 <b>Foydalanuvchi botdan chiqarildi!</b>\n\n👤 <b>Ismi:</b> ${user?.firstName || 'Nomsiz'}\n🆔 <b>ID:</b> <code>${targetUserId}</code>\n\nU endi botdan foydalana olmaydi.`,
+    { parse_mode: 'HTML' }
+  );
+
+  try {
+    await bot.api.sendMessage(targetUserId, `❌ Siz administrator tomonidan botdan chiqarildingiz.`);
+  } catch (e) {}
+});
+
+// 📊 A'zolar hisoboti va statistika
+async function sendStatsReport(ctx) {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) {
+    return ctx.reply("⛔ Bu bo'lim faqat bot egasi va admin uchun!");
+  }
+
+  const stats = storage.getStats(ADMIN_IDS);
 
   let reportText = 
-`📊 **Bot A'zolari Hisoboti:**
+`📊 <b>Bot A'zolari Hisoboti:</b>
 ━━━━━━━━━━━━━━━━━━━━
-👥 **Jami a'zolar:** ${stats.total} ta
-✅ **Tasdiqlanganlar:** ${stats.approved} ta
-⏳ **Kutilayotganlar:** ${stats.pending} ta
-❌ **Rad etilganlar:** ${stats.rejected} ta
+👥 <b>Jami begona a'zolar:</b> ${stats.total} ta
+✅ <b>Tasdiqlanganlar:</b> ${stats.approved} ta
+⏳ <b>Kutilayotganlar:</b> ${stats.pending} ta
+🚫 <b>Chiqarilgan / Rad etilgan:</b> ${stats.rejected} ta
 ━━━━━━━━━━━━━━━━━━━━\n`;
 
+  const inlineKeyboard = new InlineKeyboard();
+
   if (stats.users.length === 0) {
-    reportText += `\n*Hozircha birorta begona a'zo qo'shilmagan.*`;
+    reportText += `\n<i>Hozircha birorta begona a'zo qo'shilmagan.</i>`;
   } else {
-    reportText += `**A'zolar ro'yxati:**\n`;
+    reportText += `<b>A'zolar ro'yxati:</b>\n`;
     stats.users.slice(0, 15).forEach((u, i) => {
-      const icon = u.status === 'approved' ? '✅' : u.status === 'pending' ? '⏳' : '❌';
-      const uName = u.username ? '@' + u.username : 'username_yo\'q';
-      reportText += `${i + 1}. ${icon} ${u.firstName || 'Nomsiz'} (${uName}) - \`${u.id}\`\n`;
+      const icon = u.status === 'approved' ? '✅' : u.status === 'pending' ? '⏳' : '🚫';
+      const uName = u.username ? '@' + u.username : 'usernamesiz';
+      reportText += `${i + 1}. ${icon} <b>${u.firstName || 'Nomsiz'}</b> (${uName}) - <code>${u.id}</code>\n`;
+
+      if (u.status === 'approved') {
+        inlineKeyboard.text(`🚫 Chiqarish: ${u.firstName || u.id}`, `kick_${u.id}`).row();
+      }
     });
     if (stats.users.length > 15) {
-      reportText += `*...va yana ${stats.users.length - 15} ta a'zo.*`;
+      reportText += `\n<i>...va yana ${stats.users.length - 15} ta a'zo.</i>`;
     }
+    reportText += `\n💡 <i>A'zoni botdan chiqarish uchun pastdagi tugmani bosing yoki <code>/kick ID</code> yuboring.</i>`;
   }
 
   try {
     await ctx.reply(reportText, {
-      reply_markup: adminMenu,
+      parse_mode: 'HTML',
+      reply_markup: inlineKeyboard.inline_keyboard.length > 0 ? inlineKeyboard : adminMenu,
     });
   } catch (err) {
     console.error('sendStatsReport xatolik:', err);
@@ -282,11 +327,56 @@ bot.hears('📊 A\'zolar hisoboti', sendStatsReport);
 bot.command('stats', sendStatsReport);
 bot.command('admin', sendStatsReport);
 
+// 🚫 A'zoni chiqarish menyu tugmasi
+bot.hears('🚫 A\'zoni chiqarish', async (ctx) => {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) return;
+
+  const stats = storage.getStats(ADMIN_IDS);
+  const approvedUsers = stats.users.filter(u => u.status === 'approved');
+
+  if (approvedUsers.length === 0) {
+    return ctx.reply("✨ Hozirda botda chiqarilishi mumkin bo'lgan tasdiqlangan begona a'zolar yo'q.", {
+      reply_markup: adminMenu,
+    });
+  }
+
+  const inlineKeyboard = new InlineKeyboard();
+  for (const u of approvedUsers) {
+    inlineKeyboard.text(`🚫 Chiqarish: ${u.firstName || u.id}`, `kick_${u.id}`).row();
+  }
+
+  await ctx.reply("🚫 <b>Qaysi a'zoni botdan chiqarmoqchisiz?</b>\nPastdagi tugmani bosing yoki <code>/kick ID</code> yozib yuboring:", {
+    parse_mode: 'HTML',
+    reply_markup: inlineKeyboard,
+  });
+});
+
+// /kick, /ban, /remove buyruqlari
+bot.command(['kick', 'ban', 'remove'], async (ctx) => {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) return;
+
+  const targetId = ctx.match?.trim();
+  if (!targetId || !/^\d+$/.test(targetId)) {
+    return ctx.reply("ℹ️ Foydalanuvchini chiqarish uchun ID sini yozing:\nMisol: `/kick 123456789`", { parse_mode: 'Markdown' });
+  }
+
+  if (ADMIN_IDS.includes(targetId)) {
+    return ctx.reply("⚠️ Bot egasini yoki adminni chiqarib bo'lmaydi!");
+  }
+
+  const user = storage.banUser(targetId);
+  await ctx.reply(`🚫 Foydalanuvchi (ID: \`${targetId}\`) botdan muvaffaqiyatli chiqarildi!`, { parse_mode: 'Markdown' });
+
+  try {
+    await bot.api.sendMessage(targetId, `❌ Siz administrator tomonidan botdan chiqarildingiz.`);
+  } catch (e) {}
+});
+
 // ⏳ Kutilayotgan a'zolar ro'yxati
 bot.hears('⏳ Ruxsat kutilayotganlar', async (ctx) => {
   if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) return;
 
-  const stats = storage.getStats(SOLE_ADMIN_ID);
+  const stats = storage.getStats(ADMIN_IDS);
   const pendingUsers = stats.users.filter(u => u.status === 'pending');
 
   if (pendingUsers.length === 0) {
@@ -296,7 +386,7 @@ bot.hears('⏳ Ruxsat kutilayotganlar', async (ctx) => {
     return;
   }
 
-  await ctx.reply(`⏳ **Tasdiqlash kutilayotgan a'zolar (${pendingUsers.length} ta):**`);
+  await ctx.reply(`⏳ <b>Tasdiqlash kutilayotgan a'zolar (${pendingUsers.length} ta):</b>`, { parse_mode: 'HTML' });
 
   for (const u of pendingUsers) {
     const inlineKeyboard = new InlineKeyboard()
@@ -304,9 +394,9 @@ bot.hears('⏳ Ruxsat kutilayotganlar', async (ctx) => {
       .text('❌ Rad etish', `reject_${u.id}`);
 
     await ctx.reply(
-      `👤 **${u.firstName}** (${u.username ? '@' + u.username : 'yo\'q'})\n🆔 ID: \`${u.id}\``,
+      `👤 <b>${u.firstName}</b> (${u.username ? '@' + u.username : 'yo\'q'})\n🆔 ID: <code>${u.id}</code>`,
       {
-        parse_mode: 'Markdown',
+        parse_mode: 'HTML',
         reply_markup: inlineKeyboard,
       }
     );
@@ -512,20 +602,31 @@ bot.on('message:text', async (ctx) => {
       session.history = session.history.slice(-8);
     }
 
-    // Matnli javob yuborish
+    // 1-QADAM: Matnli javobni DARHOL yuborish (juda tez, foydalanuvchi kutib qolmasligi uchun)
     await ctx.reply(answer, {
       reply_markup: isAdmin ? adminMenu : userMenu,
     });
 
-    // Ovozli javobni ham yuborish (agar hosil bo'lsa)
-    await ctx.replyWithChatAction('record_voice');
-    audioReplyPath = await generateSpeech(audioText || answer, lang);
-    if (audioReplyPath) {
-      await ctx.replyWithVoice(new InputFile(audioReplyPath));
-    }
+    // 2-QADAM: Adminga jonli kuzatuv xabarini yuborish
+    notifyAdminAboutChat(ctx.from, text, answer, false).catch(() => {});
 
-    // Adminga suhbatni ko'rsatish
-    await notifyAdminAboutChat(ctx.from, text, answer, false);
+    // 3-QADAM: Agar foydalanuvchi duo, oyat yoki ovoz so'ragan bo'lsa, tajvidli ovoz bilan ham yuborish
+    const lower = text.toLowerCase();
+    const wantsAudio = lower.includes('duo') || 
+                       lower.includes('suras') || 
+                       lower.includes('oyat') || 
+                       lower.includes('ovoz') || 
+                       lower.includes('tajvid') || 
+                       lower.includes('o\'qi') || 
+                       lower.includes('eshit');
+
+    if (wantsAudio) {
+      ctx.replyWithChatAction('record_voice').catch(() => {});
+      audioReplyPath = await generateSpeech(audioText || answer, lang);
+      if (audioReplyPath) {
+        await ctx.replyWithVoice(new InputFile(audioReplyPath));
+      }
+    }
 
   } catch (error) {
     console.error('Xabarga javob berishda xatolik:', error);
@@ -560,12 +661,12 @@ async function startBot() {
     console.log('🚀 jfme Telegram Voice AI Bot ishga tushmoqda...');
     
     // Namoz vaqtlari eslatma xizmatini ishga tushirish (10 daqiqa oldin eslatadi)
-    startPrayerReminderService(bot, SOLE_ADMIN_ID);
+    startPrayerReminderService(bot, ADMIN_IDS);
 
     await bot.start({
       onStart: (botInfo) => {
         console.log(`✅ Bot muvaffaqiyatli ishga tushdi: @${botInfo.username}`);
-        console.log(`👑 Yagona Ega va Admin: @${SOLE_ADMIN_USERNAME} (ID: ${SOLE_ADMIN_ID})`);
+        console.log(`👑 Yagona Ega va Adminlar: @${ADMIN_USERNAMES.join(', @')} (ID: ${ADMIN_IDS.join(', ')})`);
       },
     });
   } catch (error) {

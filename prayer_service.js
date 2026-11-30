@@ -132,20 +132,23 @@ export function startPrayerReminderService(bot, soleAdminId) {
 
       const mainPrayers = ['Fajr', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'];
 
-      // Barcha tasdiqlangan foydalanuvchilar va Admin
+      // Barcha tasdiqlangan foydalanuvchilar va Adminlar
       const allUsers = storage.getAllUsers();
       const recipients = [];
+      const adminList = Array.isArray(soleAdminId) ? soleAdminId.map(String) : [String(soleAdminId)];
 
-      // Adminni qo'shish
-      const adminUser = storage.getUser(soleAdminId);
-      recipients.push({
-        id: soleAdminId,
-        name: adminUser?.firstName || 'Khasanboy',
-      });
+      // Adminlarni qo'shish
+      for (const aId of adminList) {
+        const adminUser = storage.getUser(aId);
+        recipients.push({
+          id: aId,
+          name: adminUser?.firstName || 'Khasanboy',
+        });
+      }
 
       // Boshqa tasdiqlangan a'zolarni qo'shish
       for (const u of Object.values(allUsers)) {
-        if (String(u.id) !== String(soleAdminId) && u.status === 'approved') {
+        if (!adminList.includes(String(u.id)) && u.status === 'approved') {
           recipients.push({
             id: u.id,
             name: u.firstName || 'Birodarim',

@@ -76,9 +76,37 @@ export const storage = {
     return null;
   },
 
-  isApproved(userId, adminId) {
-    // Admin har doim tasdiqlangan
-    if (String(userId) === String(adminId)) {
+  banUser(userId) {
+    const users = loadUsers();
+    if (users[userId]) {
+      users[userId].status = 'banned';
+      users[userId].bannedAt = new Date().toISOString();
+      saveUsers(users);
+      return users[userId];
+    }
+    users[userId] = {
+      id: Number(userId) || userId,
+      status: 'banned',
+      bannedAt: new Date().toISOString(),
+    };
+    saveUsers(users);
+    return users[userId];
+  },
+
+  removeUser(userId) {
+    const users = loadUsers();
+    if (users[userId]) {
+      const removed = users[userId];
+      delete users[userId];
+      saveUsers(users);
+      return removed;
+    }
+    return null;
+  },
+
+  isApproved(userId, adminIds = []) {
+    const adminList = Array.isArray(adminIds) ? adminIds.map(String) : [String(adminIds)];
+    if (adminList.includes(String(userId))) {
       return true;
     }
     const user = this.getUser(userId);
@@ -89,15 +117,16 @@ export const storage = {
     return loadUsers();
   },
 
-  getStats(adminId) {
+  getStats(adminIds = []) {
+    const adminList = Array.isArray(adminIds) ? adminIds.map(String) : [String(adminIds)];
     const users = loadUsers();
     const list = Object.values(users);
-    const nonAdminList = list.filter(u => String(u.id) !== String(adminId));
+    const nonAdminList = list.filter(u => !adminList.includes(String(u.id)));
     
     const total = nonAdminList.length;
     const approved = nonAdminList.filter(u => u.status === 'approved').length;
     const pending = nonAdminList.filter(u => u.status === 'pending').length;
-    const rejected = nonAdminList.filter(u => u.status === 'rejected').length;
+    const rejected = nonAdminList.filter(u => u.status === 'rejected' || u.status === 'banned').length;
 
     return { total, approved, pending, rejected, users: nonAdminList };
   }
