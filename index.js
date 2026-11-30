@@ -1,434 +1,576 @@
-/**
- * @license
- * Copyright 2026 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
-var __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) {
-    if (value !== null && value !== void 0) {
-        if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Object expected.");
-        var dispose, inner;
-        if (async) {
-            if (!Symbol.asyncDispose) throw new TypeError("Symbol.asyncDispose is not defined.");
-            dispose = value[Symbol.asyncDispose];
-        }
-        if (dispose === void 0) {
-            if (!Symbol.dispose) throw new TypeError("Symbol.dispose is not defined.");
-            dispose = value[Symbol.dispose];
-            if (async) inner = dispose;
-        }
-        if (typeof dispose !== "function") throw new TypeError("Object not disposable.");
-        if (inner) dispose = function() { try { inner.call(this); } catch (e) { return Promise.reject(e); } };
-        env.stack.push({ value: value, dispose: dispose, async: async });
-    }
-    else if (async) {
-        env.stack.push({ async: true });
-    }
-    return value;
-};
-var __disposeResources = (this && this.__disposeResources) || (function (SuppressedError) {
-    return function (env) {
-        function fail(e) {
-            env.error = env.hasError ? new SuppressedError(e, env.error, "An error was suppressed during disposal.") : e;
-            env.hasError = true;
-        }
-        var r, s = 0;
-        function next() {
-            while (r = env.stack.pop()) {
-                try {
-                    if (!r.async && s === 1) return s = 0, env.stack.push(r), Promise.resolve().then(next);
-                    if (r.dispose) {
-                        var result = r.dispose.call(r.value);
-                        if (r.async) return s |= 2, Promise.resolve(result).then(next, function(e) { fail(e); return next(); });
-                    }
-                    else s |= 1;
-                }
-                catch (e) {
-                    fail(e);
-                }
-            }
-            if (s === 1) return env.hasError ? Promise.reject(env.error) : Promise.resolve();
-            if (env.hasError) throw env.error;
-        }
-        return next();
-    };
-})(typeof SuppressedError === "function" ? SuppressedError : function (error, suppressed, message) {
-    var e = new Error(message);
-    return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import https from 'https';
+import http from 'http';
+import { Bot, InputFile, Keyboard, InlineKeyboard } from 'grammy';
+import { config, validateConfig } from './config.js';
+import { processAudioWithGemini, processTextWithGemini, generateSpeech } from './ai.js';
+import { storage } from './storage.js';
+import { startPrayerReminderService, getPrayerTimesText } from './prayer_service.js';
+
+// Render bulutli serveri uchun 24/7 Health-Check serveri
+const PORT = process.env.PORT || 3000;
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('🕌 jfme Telegram Voice AI Bot Render serverida 24/7 ishlab turibdi!\n');
 });
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { BrowserManager } from './BrowserManager.js';
-import { ConfigParser } from './config/ConfigParser.js';
-import { ConfigWatcher } from './config/ConfigWatcher.js';
-import { DEFAULT_FILESYSTEM_ROOT, } from './config/mcp-options.js';
-import { ServerConfig } from './config/ServerConfig.js';
-import { loadIssueDescriptions } from './devtools/issueDescriptions.js';
-import { McpContext } from './McpContext.js';
-import { HeapSnapshotManager } from './processors/HeapSnapshotManager.js';
-import { ClearcutLogger } from './telemetry/ClearcutLogger.js';
-import { FilePersistence } from './telemetry/persistence.js';
-import { McpServer as SdkMcpServer, ProtocolError, ProtocolErrorCode, puppeteer, } from './third_party/index.js';
-import { ToolHandler } from './ToolHandler.js';
-import { createTools } from './tools/tools.js';
-import { logCruxDisclaimer } from './utils/disclaimers.js';
-import { getErrorMessage } from './utils/errorHandling.js';
-import { logger } from './utils/logger.js';
-import { TaskRunner } from './utils/TaskRunner.js';
-import { VERSION } from './version.js';
-puppeteer.setFollowSymlinks(false);
-/**
- * Timeout for a `roots/list` that a tool call is waiting on, matching the 5s
- * default used for page operations. `getContext()` awaits it before
- * `ToolHandler` enters the task runner, so leaving it unbounded lets a client
- * that negotiates `roots` but does not answer delay every tool for the SDK's
- * default of 60s. Background refreshes are not bounded by this, so roots a
- * slow client sends late still land.
- */
-const ROOTS_REQUEST_TIMEOUT = 5_000;
-export class McpServer {
-    server;
-    #config;
-    #browserManager;
-    #context;
-    /** Runs every tool call and config reload. */
-    #taskRunner = new TaskRunner();
-    #heapSnapshotManager = new HeapSnapshotManager(this.#taskRunner);
-    /**
-     * Client roots stay valid across browser reconnects and only the client can
-     * invalidate them through a `roots/list_changed` notification. CLI-configured
-     * roots are read from `#config` when combining roots.
-     */
-    #lastClientRoots;
-    /**
-     * The bounded initial `roots/list` request. Every tool call that starts
-     * before the client answered waits on the same request, so a client that
-     * negotiates roots but never answers only delays the first calls.
-     */
-    #initialRoots;
-    #configWatcher;
-    #tools = new Map();
-    constructor(config, options) {
-        this.#config = config;
-        this.#browserManager = options.browserManager;
-        const serverArgs = this.#config.resolved;
-        if (serverArgs.usageStatistics) {
-            ClearcutLogger.initialize({
-                persistence: new FilePersistence(),
-                logFile: serverArgs.logFile,
-                appVersion: VERSION,
-                clearcutEndpoint: serverArgs.clearcutEndpoint,
-                clearcutForceFlushIntervalMs: serverArgs.clearcutForceFlushIntervalMs,
-                clearcutIncludePidHeader: serverArgs.clearcutIncludePidHeader,
-            });
-        }
-        this.server = new SdkMcpServer({
-            name: 'chrome_devtools',
-            title: 'Chrome DevTools MCP server',
-            version: VERSION,
-        }, {
-            capabilities: { logging: {}, tools: { listChanged: true } },
-            // Enabling or updating many tools at once sends a single notification.
-            debouncedNotificationMethods: ['notifications/tools/list_changed'],
-        });
-        this.#context = McpContext.create(logger, {
-            config: this.#config,
-            heapSnapshotManager: this.#heapSnapshotManager,
-            taskRunner: this.#taskRunner,
-            getBrowser: () => this.#browserManager.ensureBrowser(),
-        });
-        this.#context.setRoots(this.#combinedRoots());
-        this.server.server.setRequestHandler('logging/setLevel', () => {
-            return {};
-        });
-        this.server.server.oninitialized = () => {
-            const clientName = this.server.server.getClientVersion()?.name;
-            if (clientName) {
-                ClearcutLogger.get()?.setClientName(clientName);
-            }
-            if (this.server.server.getClientCapabilities()?.roots) {
-                void this.#updateRoots();
-                this.server.server.setNotificationHandler('notifications/roots/list_changed', () => {
-                    void this.#updateRoots();
-                });
-            }
-            else if (!this.#config.resolved.allowUnrestrictedPaths &&
-                ((this.#config.resolved.filesystemRoot ?? []).length === 0 ||
-                    this.#config.resolved.filesystemRoot === DEFAULT_FILESYSTEM_ROOT)) {
-                console.warn('[chrome-devtools-mcp] The connecting client did not negotiate the MCP roots ' +
-                    'capability. Tools that read or write local files will be restricted to the OS temp directory. ' +
-                    'To restore the previous unrestricted behavior, start the server with ' +
-                    '--allow-unrestricted-paths.');
-            }
-        };
-    }
-    async connect(transport) {
-        if (this.#config.resolved.watchConfig) {
-            this.watchConfig();
-        }
-        return await this.server.connect(transport);
-    }
-    async callTool(name, args = {}) {
-        const toolHandler = this.#tools.get(name)?.handler;
-        if (!toolHandler) {
-            return {
-                content: [
-                    {
-                        type: 'text',
-                        text: `Tool ${name} not found`,
-                    },
-                ],
-                isError: true,
-            };
-        }
-        return await toolHandler.handle(args);
-    }
-    /**
-     * Applies a new config to the running server. Only reloadable options are
-     * applied, all other options keep the value the server was started with.
-     * Tools are updated in place and only tools whose listing changed notify
-     * the client, which results in at most one `tools/list_changed`
-     * notification.
-     */
-    async applyConfig(config) {
-        const env_1 = { stack: [], error: void 0, hasError: false };
-        try {
-            // Goes ahead of waiting tool calls and waits for running ones, so every
-            // waiting call runs with the new config.
-            const guard = __addDisposableResource(env_1, await this.#taskRunner.pause(), false);
-            await this.#applyConfigLocked(this.#config.mergeReloadable(config));
-        }
-        catch (e_1) {
-            env_1.error = e_1;
-            env_1.hasError = true;
-        }
-        finally {
-            __disposeResources(env_1);
-        }
-    }
-    async #applyConfigLocked(nextConfig) {
-        const previousArgs = this.#config.resolved;
-        const nextArgs = nextConfig.resolved;
-        // Build everything before committing so that a throwing tool factory
-        // leaves the server untouched.
-        const updates = [];
-        for (const tool of createTools(nextArgs)) {
-            const entry = this.#tools.get(tool.name);
-            if (entry) {
-                updates.push({ entry, tool });
-            }
-        }
-        this.#config.commit(nextConfig);
-        for (const { entry, tool } of updates) {
-            if (entry.handler.update(tool)) {
-                entry.registeredTool.update({
-                    description: tool.description,
-                    paramsSchema: entry.handler.registeredInputSchema,
-                    annotations: tool.annotations,
-                    enabled: !entry.handler.disabled,
-                });
-            }
-        }
-        if (!previousArgs.performanceCrux || previousArgs.slim) {
-            logCruxDisclaimer(nextArgs);
-        }
-        this.#context.setRoots(this.#combinedRoots());
-        await this.#context.onConfigChanged(previousArgs);
-    }
-    /**
-     * Watches the config file and applies its changes to the running server.
-     */
-    watchConfig() {
-        const configPath = this.#config.configPath;
-        if (!configPath) {
-            console.error('--watchConfig has no effect because no config file was found.');
-            return;
-        }
-        this.#configWatcher?.dispose();
-        this.#configWatcher = undefined;
-        const watcher = new ConfigWatcher(configPath, content => this.#reloadConfig(watcher, configPath, content));
-        try {
-            watcher.start();
-        }
-        catch (err) {
-            watcher.dispose();
-            console.error(`Failed to watch ${configPath}: ${getErrorMessage(err)}`);
-            return;
-        }
-        this.#configWatcher = watcher;
-    }
-    async #reloadConfig(watcher, configPath, content) {
-        const env_2 = { stack: [], error: void 0, hasError: false };
-        try {
-            const guard = __addDisposableResource(env_2, await this.#taskRunner.pause(), false);
-            if (this.#configWatcher !== watcher) {
-                return;
-            }
-            let config;
-            let nextConfig;
-            try {
-                const fileArgs = ConfigParser.parseConfigFile(configPath, content);
-                config = this.#config.withFileArgs(fileArgs);
-                nextConfig = this.#config.mergeReloadable(config);
-            }
-            catch (err) {
-                const message = `Keeping the previous configuration, failed to reload ${configPath}: ${getErrorMessage(err)}`;
-                logger?.(message);
-                console.error(message);
-                return;
-            }
-            await this.#applyConfigLocked(nextConfig);
-            const restartRequired = this.#config.getRestartRequiredChanges(config);
-            logger?.(`Applied config changes from ${configPath}`);
-            if (restartRequired.length > 0) {
-                const message = `Restart chrome-devtools-mcp to fully apply changes to ${restartRequired.map(name => `--${name}`).join(', ')} from ${configPath}.`;
-                logger?.(message);
-                console.error(message);
-            }
-        }
-        catch (e_2) {
-            env_2.error = e_2;
-            env_2.hasError = true;
-        }
-        finally {
-            __disposeResources(env_2);
-        }
-    }
-    /**
-     * Closes the MCP connection and disposes internal context/listeners.
-     */
-    async close() {
-        this.#configWatcher?.dispose();
-        this.#configWatcher = undefined;
-        try {
-            this.#context.dispose();
-        }
-        catch (err) {
-            logger?.('Failed to dispose context', err);
-        }
-        this.#heapSnapshotManager.dispose();
-        await Promise.allSettled([
-            this.#browserManager.close(),
-            this.server.close(),
-        ]);
-    }
-    [Symbol.dispose]() {
-        this.close().catch(err => {
-            logger?.('Failed to dispose McpServer', err);
-        });
-    }
-    async [Symbol.asyncDispose]() {
-        await this.close();
-    }
-    static async from(config, options) {
-        const server = new McpServer(config, options);
-        await server.#init();
-        return server;
-    }
-    async #init() {
-        // Tool definitions take a ParsedArguments snapshot; reload recreates them.
-        for (const tool of createTools(this.#config.resolved)) {
-            this.#registerTool(tool);
-        }
-        this.#setToolCallRequestHandler();
-        await loadIssueDescriptions();
-    }
-    #combinedRoots() {
-        const serverArgs = this.#config.resolved;
-        const configuredRoots = (serverArgs.allowUnrestrictedPaths ? [] : (serverArgs.filesystemRoot ?? [])).map(root => {
-            const rootPath = path.resolve(root);
-            return {
-                uri: pathToFileURL(rootPath).href,
-                name: path.basename(rootPath) || rootPath,
-            };
-        });
-        if (configuredRoots.length === 0 && this.#lastClientRoots === undefined) {
-            return undefined;
-        }
-        return [...configuredRoots, ...(this.#lastClientRoots ?? [])];
-    }
-    /**
-     * `timeout` is only passed where a tool call is waiting on the result – the
-     * background refreshes (on initialization and `roots/list_changed`) block
-     * nobody, so bounding them would just discard roots a slow client was about
-     * to send
-     */
-    async #updateRoots(timeout) {
-        if (!this.server.server.getClientCapabilities()?.roots) {
-            return;
-        }
-        try {
-            const result = await this.server.server.request({ method: 'roots/list' }, timeout === undefined ? undefined : { timeout });
-            this.#lastClientRoots = result.roots;
-            this.#context.setRoots(this.#combinedRoots());
-        }
-        catch (e) {
-            logger?.('Failed to list roots', e);
-        }
-    }
-    async #getContext() {
-        if (this.#lastClientRoots === undefined) {
-            // Nothing listed yet, so this call has to wait – bounded, since every
-            // tool call waits on it, and a later background refresh still lands
-            this.#initialRoots ??= this.#updateRoots(ROOTS_REQUEST_TIMEOUT);
-            await this.#initialRoots;
-        }
-        return this.#context;
-    }
-    #createToolHandler(tool) {
-        return new ToolHandler(tool, this.#config, () => this.#getContext(), () => this.#browserManager.abandonPendingAttempt());
-    }
-    /**
-     * Overrides the SDK's `tools/call` handler so enabled and input-schema
-     * checks run inside `ToolHandler.handle()` inside the task runner.
-     */
-    #setToolCallRequestHandler() {
-        this.server.server.setRequestHandler('tools/call', async (request) => {
-            const entry = this.#tools.get(request.params.name);
-            if (!entry) {
-                throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Tool ${request.params.name} not found`);
-            }
-            const result = await entry.handler.handle(request.params.arguments, {
-                viaMcp: true,
-            });
-            return this.server.server.projectCallToolResult(result, undefined);
-        });
-    }
-    #registerTool(tool) {
-        const handler = this.#createToolHandler(tool);
-        const registeredTool = this.server.registerTool(tool.name, {
-            description: tool.description,
-            inputSchema: handler.registeredInputSchema,
-            annotations: tool.annotations,
-        }, args => handler.handle(args));
-        if (handler.disabled) {
-            registeredTool.disable();
-        }
-        this.#tools.set(tool.name, { handler, registeredTool });
-    }
+server.on('error', (err) => {
+  console.warn(`Health-check server port ogohlantirishi:`, err.message);
+});
+server.listen(PORT, () => {
+  console.log(`🌍 Health-check serveri ${PORT}-portda ishga tushdi.`);
+});
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const tempDir = path.join(__dirname, 'temp');
+
+if (!fs.existsSync(tempDir)) {
+  fs.mkdirSync(tempDir, { recursive: true });
 }
-/**
- * Creates and initializes a Chrome DevTools MCP server instance.
- *
- * Maintained as a public API for backwards compatibility because external
- * consumers and integrations rely on `createMcpServer()`. For new code,
- * prefer using `McpServer.from(config, options)`.
- */
-export async function createMcpServer(serverArgs, options) {
-    // createMcpServer takes a flat ParsedArguments snapshot and only returns
-    // SdkMcpServer, so instances created here are never reloaded.
-    const serverConfig = new ServerConfig({
-        cliArgs: {},
-        fileArgs: {},
-        configPath: undefined,
-        resolved: serverArgs,
-    });
-    const browserManager = new BrowserManager(serverConfig, {
-        logFile: options.logFile,
-    });
-    const server = await McpServer.from(serverConfig, {
-        browserManager,
-        ...options,
-    });
-    return { server: server.server };
+
+// Konfiguratsiyani tekshirish
+const missingEnv = validateConfig();
+if (missingEnv.length > 0) {
+  console.warn(`\n⚠️ DIQQAT: .env faylida quyidagi kalitlar topilmadi: ${missingEnv.join(', ')}`);
 }
-//# sourceMappingURL=index.js.map
+
+// YAGONA VA MUTLAQ ADMIN (@kabilovkh)
+const SOLE_ADMIN_ID = '8625067569';
+const SOLE_ADMIN_USERNAME = 'kabilovkh';
+
+function isOwnerAdmin(userId, username) {
+  if (String(userId) === SOLE_ADMIN_ID) return true;
+  if (username && username.toLowerCase() === SOLE_ADMIN_USERNAME) return true;
+  return false;
+}
+
+// Telegram bot obyekti
+const bot = new Bot(config.telegramToken || 'DUMMY_TOKEN');
+
+// Har bir xabarni log qilish
+bot.use(async (ctx, next) => {
+  if (ctx.from) {
+    const isAdmin = isOwnerAdmin(ctx.from.id, ctx.from.username);
+    console.log(`[XABAR] Kimdan: ${ctx.from.first_name} (@${ctx.from.username || 'yo\'q'}) ID: ${ctx.from.id} | Adminmi: ${isAdmin ? 'HA (EGA)' : 'YO\'Q'} | Turi: ${ctx.message?.text || (ctx.message?.voice ? 'VOICE' : 'OTHER')}`);
+  }
+  await next();
+});
+
+// Suhbat tarixi
+const userSessions = new Map();
+
+function getSession(userId) {
+  if (!userSessions.has(userId)) {
+    userSessions.set(userId, {
+      history: [],
+      state: null,
+    });
+  }
+  return userSessions.get(userId);
+}
+
+// 👑 Ega / Admin menyusi (Faqat @kabilovkh uchun)
+const adminMenu = new Keyboard()
+  .text('🎙️ Ovozli suhbat').text('🕌 Namoz vaqtlari').row()
+  .text('📊 A\'zolar hisoboti').text('⏳ Ruxsat kutilayotganlar').row()
+  .text('🔄 Tarixni tozalash').text('ℹ️ Yordam')
+  .resized();
+
+// 👤 Oddiy tasdiqlangan foydalanuvchilar menyusi
+const userMenu = new Keyboard()
+  .text('🎙️ Ovozli suhbat').text('🕌 Namoz vaqtlari').row()
+  .text('🔄 Tarixni tozalash').text('ℹ️ Yordam')
+  .resized();
+
+/**
+ * Faylni URL orqali yuklab olish funksiyasi
+ */
+function downloadFile(url, destPath) {
+  return new Promise((resolve, reject) => {
+    const file = fs.createWriteStream(destPath);
+    https.get(url, (response) => {
+      response.pipe(file);
+      file.on('finish', () => {
+        file.close(resolve);
+      });
+    }).on('error', (err) => {
+      fs.unlink(destPath, () => {});
+      reject(err);
+    });
+  });
+}
+
+/**
+ * Faqat yagona Adminga (@kabilovkh) suhbatlarni ko'rsatish
+ */
+async function notifyAdminAboutChat(user, userMessage, aiResponse, isVoice = false) {
+  if (isOwnerAdmin(user.id, user.username)) return; // Admin o'z suhbatini o'ziga yubormaydi
+
+  const typeIcon = isVoice ? '🎙️ Ovozli xabar' : '💬 Matnli xabar';
+  const monitorText = 
+`👁️ **[JONLI SUHBAT KUZATUVI]**
+👤 **Foydalanuvchi:** ${user.first_name || ''} ${user.last_name || ''}
+🔗 **Username:** ${user.username ? '@' + user.username : 'yo\'q'}
+🆔 **ID:** \`${user.id}\`
+📌 **Turi:** ${typeIcon}
+
+🗣️ **Uning gapi:**
+"${userMessage}"
+
+🤖 **AI javobi:**
+"${aiResponse}"`;
+
+  try {
+    await bot.api.sendMessage(SOLE_ADMIN_ID, monitorText, { parse_mode: 'Markdown' });
+  } catch (e) {
+    console.error('Adminga kuzatuv xabarini yuborishda xatolik:', e.message);
+  }
+}
+
+/**
+ * Foydalanuvchining botdan foydalanish huquqini tekshirish
+ */
+async function checkUserAccess(ctx) {
+  const userId = ctx.from.id;
+  const username = ctx.from.username;
+
+  // Agar foydalanuvchi yagona Admin (@kabilovkh) bo'lsa - har doim 100% ruxsat
+  if (isOwnerAdmin(userId, username)) {
+    return true;
+  }
+
+  // Ro'yxatdan o'tganligini tekshirish
+  const existingUser = storage.getUser(userId);
+
+  if (!existingUser) {
+    // Yangi foydalanuvchini pending qilib ro'yxatga olish
+    storage.registerUser(ctx.from);
+
+    // Foydalanuvchiga ogohlantirish
+    await ctx.reply(
+      `⏳ **Assalomu alaykum, ${ctx.from.first_name || 'do\'stim'}!**\n\n` +
+      `Sizning arizangiz bot egasiga (@kabilovkh) yuborildi.\n` +
+      `Admin tasdiqlaganidan so'ng bot siz bilan ovozli suhbatni boshlaydi. Iltimos, kuting...`,
+      { parse_mode: 'Markdown' }
+    );
+
+    // Faqat yagona Adminga tasdiqlash tugmalari bilan xabar
+    const inlineKeyboard = new InlineKeyboard()
+      .text('✅ Ruxsat berish', `approve_${userId}`)
+      .text('❌ Rad etish', `reject_${userId}`);
+
+    const requestText = 
+`🔔 **Yangi a'zo qo'shildi! Ruxsat so'ramoqda:**\n\n` +
+`👤 **Ismi:** ${ctx.from.first_name || ''} ${ctx.from.last_name || ''}\n` +
+`🔗 **Username:** ${username ? '@' + username : 'yo\'q'}\n` +
+`🆔 **ID:** \`${userId}\``;
+
+    try {
+      await bot.api.sendMessage(SOLE_ADMIN_ID, requestText, {
+        parse_mode: 'Markdown',
+        reply_markup: inlineKeyboard,
+      });
+    } catch (err) {
+      console.error('Adminga so\'rov yuborishda xatolik:', err.message);
+    }
+    return false;
+  }
+
+  if (existingUser.status === 'pending') {
+    await ctx.reply("⏳ Arizangiz hali admin (@kabilovkh) tomonidan ko'rib chiqilmoqda. Iltimos, kuting...");
+    return false;
+  }
+
+  if (existingUser.status === 'rejected') {
+    await ctx.reply("❌ Afsuski, sizga ushbu botdan foydalanish uchun ruxsat berilmagan.");
+    return false;
+  }
+
+  return true; // status === 'approved'
+}
+
+// Admin uchun foydalanuvchilarni tasdiqlash (Callback Query)
+bot.callbackQuery(/^approve_(\d+)$/, async (ctx) => {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) {
+    await ctx.answerCallbackQuery({ text: "Siz admin emassiz! Faqat @kabilovkh tasdiqlay oladi.", show_alert: true });
+    return;
+  }
+
+  const targetUserId = ctx.match[1];
+  const user = storage.approveUser(targetUserId);
+
+  await ctx.editMessageText(
+    `✅ **Ruxsat berildi!**\n👤 Ismi: ${user?.firstName || targetUserId}\n🆔 ID: \`${targetUserId}\``,
+    { parse_mode: 'Markdown' }
+  );
+  await ctx.answerCallbackQuery({ text: "Foydalanuvchiga ruxsat berildi!" });
+
+  // Foydalanuvchiga tasdiq xabarini yuborish
+  try {
+    await bot.api.sendMessage(
+      targetUserId,
+      `🎉 **Arizangiz tasdiqlandi!**\n\nAdmin sizga botdan foydalanishga ruxsat berdi. Endi bemalol mikrofon tugmasini bosib ovozli xabar yuborishingiz mumkin! 👇`,
+      { reply_markup: userMenu }
+    );
+  } catch (e) {
+    console.error('Foydalanuvchiga xabar jo\'natib bo\'lmadi:', e.message);
+  }
+});
+
+// Admin uchun foydalanuvchini rad etish
+bot.callbackQuery(/^reject_(\d+)$/, async (ctx) => {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) {
+    await ctx.answerCallbackQuery({ text: "Siz admin emassiz!", show_alert: true });
+    return;
+  }
+
+  const targetUserId = ctx.match[1];
+  const user = storage.rejectUser(targetUserId);
+
+  await ctx.editMessageText(
+    `❌ **Foydalanuvchi rad etildi!**\n👤 Ismi: ${user?.firstName || targetUserId}\n🆔 ID: \`${targetUserId}\``,
+    { parse_mode: 'Markdown' }
+  );
+  await ctx.answerCallbackQuery({ text: "Rad etildi!" });
+
+  try {
+    await bot.api.sendMessage(targetUserId, `❌ Afsuski, sizning arizangiz rad etildi.`);
+  } catch (e) {}
+});
+
+// 📊 A'zolar hisoboti va statistika (Faqat @kabilovkh uchun)
+async function sendStatsReport(ctx) {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) return;
+
+  const stats = storage.getStats(SOLE_ADMIN_ID);
+
+  let reportText = 
+`📊 **Bot A'zolari Hisoboti:**
+━━━━━━━━━━━━━━━━━━━━
+👥 **Jami a'zolar:** ${stats.total} ta
+✅ **Tasdiqlanganlar:** ${stats.approved} ta
+⏳ **Kutilayotganlar:** ${stats.pending} ta
+❌ **Rad etilganlar:** ${stats.rejected} ta
+━━━━━━━━━━━━━━━━━━━━\n`;
+
+  if (stats.users.length === 0) {
+    reportText += `\n*Hozircha birorta begona a'zo qo'shilmagan.*`;
+  } else {
+    reportText += `**A'zolar ro'yxati:**\n`;
+    stats.users.slice(0, 15).forEach((u, i) => {
+      const icon = u.status === 'approved' ? '✅' : u.status === 'pending' ? '⏳' : '❌';
+      const uName = u.username ? '@' + u.username : 'username_yo\'q';
+      reportText += `${i + 1}. ${icon} ${u.firstName || 'Nomsiz'} (${uName}) - \`${u.id}\`\n`;
+    });
+    if (stats.users.length > 15) {
+      reportText += `*...va yana ${stats.users.length - 15} ta a'zo.*`;
+    }
+  }
+
+  try {
+    await ctx.reply(reportText, {
+      reply_markup: adminMenu,
+    });
+  } catch (err) {
+    console.error('sendStatsReport xatolik:', err);
+  }
+}
+
+bot.hears('📊 A\'zolar hisoboti', sendStatsReport);
+bot.command('stats', sendStatsReport);
+bot.command('admin', sendStatsReport);
+
+// ⏳ Kutilayotgan a'zolar ro'yxati
+bot.hears('⏳ Ruxsat kutilayotganlar', async (ctx) => {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) return;
+
+  const stats = storage.getStats(SOLE_ADMIN_ID);
+  const pendingUsers = stats.users.filter(u => u.status === 'pending');
+
+  if (pendingUsers.length === 0) {
+    await ctx.reply("✨ Hozirda ruxsat kutilayotgan yangi a'zolar yo'q.", {
+      reply_markup: adminMenu,
+    });
+    return;
+  }
+
+  await ctx.reply(`⏳ **Tasdiqlash kutilayotgan a'zolar (${pendingUsers.length} ta):**`);
+
+  for (const u of pendingUsers) {
+    const inlineKeyboard = new InlineKeyboard()
+      .text('✅ Ruxsat berish', `approve_${u.id}`)
+      .text('❌ Rad etish', `reject_${u.id}`);
+
+    await ctx.reply(
+      `👤 **${u.firstName}** (${u.username ? '@' + u.username : 'yo\'q'})\n🆔 ID: \`${u.id}\``,
+      {
+        parse_mode: 'Markdown',
+        reply_markup: inlineKeyboard,
+      }
+    );
+  }
+});
+
+// /start komandasi
+bot.command('start', async (ctx) => {
+  const isAllowed = await checkUserAccess(ctx);
+  if (!isAllowed) return;
+
+  const session = getSession(ctx.from.id);
+  session.history = [];
+
+  const isAdmin = isOwnerAdmin(ctx.from.id, ctx.from.username);
+
+  if (isAdmin) {
+    const welcomeAdmin = 
+`👑 **Assalomu alaykum va rahmatullohi va barakotuh, Hurmatli Bot Egasi (@kabilovkh)!**
+
+Siz botning **yagona va mutlaq adminisiz**. Bot to'liq Qur'oni Karim va Sahih Hadislar asosida javob beradigan qilib sozlandi:
+• Har bir savolga Qur'ondan sura/oyat va sahih hadislardan aniq dalillar keltiradi.
+• O'zbek, Rus va Ingliz tillarida erkin va ravon ovozda gapiradi.
+• Barcha yangi a'zolarni tasdiqlash va a'zolar hisoboti faqat sizga tegishli.
+
+Mikrofonni bosib bemalol ovozli Islomiy savollaringizni berishingiz mumkin! 👇`;
+
+    await ctx.reply(welcomeAdmin, {
+      parse_mode: 'Markdown',
+      reply_markup: adminMenu,
+    });
+  } else {
+    const welcomeUser = 
+`📖 **Assalomu alaykum va rahmatullohi va barakotuh!**
+
+Men **jfme** — Qur'oni Karim oyatlari va Payg'ambarimiz (s.a.v.)ning sahih hadislari asosida savollarga aniq dalillar bilan javob beruvchi Islomiy ovozli yordamchingizman.
+
+🎙️ Menga shunchaki **ovozli xabar (voice note)** yuboring — men sizga o'zbek, rus yoki ingliz tilida Qur'on va Hadislardan dalillar bilan ovozli javob beraman! 👇`;
+
+    await ctx.reply(welcomeUser, {
+      parse_mode: 'Markdown',
+      reply_markup: userMenu,
+    });
+  }
+});
+
+// Yordam bo'limi
+bot.hears('ℹ️ Yordam', async (ctx) => {
+  const isAllowed = await checkUserAccess(ctx);
+  if (!isAllowed) return;
+
+  const helpText = 
+`💡 **Botdan foydalanish bo'yicha ma'lumot:**
+
+1. **Ovozli savol berish:**
+   Mikrofon tugmasini bosing va O'zbek, Rus yoki Ingliz tilida Islom, Qur'on, namoz, axloq yoki hayotiy masalalar bo'yicha savolingizni yuboring.
+2. **Aniq dalillar:**
+   Bot har bir javobida Qur'oni Karim suralari, oyat raqamlari va Imom Buxoriy, Imom Muslim kabi mo'tabar to'plamlardagi sahih hadislarni dalil qilib keltiradi.
+3. **Ovozli javob:**
+   Javob sizga ravon va samimiy ovozli xabar shaklida yuboriladi.
+
+🔄 Yangi mavzu boshlamoqchi bo'lsangiz, **"Tarixni tozalash"** tugmasini bosing.`;
+
+  const isAdmin = isOwnerAdmin(ctx.from.id, ctx.from.username);
+  await ctx.reply(helpText, {
+    parse_mode: 'Markdown',
+    reply_markup: isAdmin ? adminMenu : userMenu,
+  });
+});
+
+// Tarixni tozalash
+bot.hears('🔄 Tarixni tozalash', async (ctx) => {
+  const isAllowed = await checkUserAccess(ctx);
+  if (!isAllowed) return;
+
+  const session = getSession(ctx.from.id);
+  session.history = [];
+  const isAdmin = isOwnerAdmin(ctx.from.id, ctx.from.username);
+
+  await ctx.reply("✨ Suhbat tarixi tozalandi. Yangi suhbatni boshlashingiz mumkin!", {
+    reply_markup: isAdmin ? adminMenu : userMenu,
+  });
+});
+
+// Ovozli suhbat tugmasi
+bot.hears('🎙️ Ovozli suhbat', async (ctx) => {
+  const isAllowed = await checkUserAccess(ctx);
+  if (!isAllowed) return;
+
+  const isAdmin = isOwnerAdmin(ctx.from.id, ctx.from.username);
+  await ctx.reply("🎙️ Menga ovozli xabar yuboring! O'zbekcha, ruscha yoki inglizcha bemalol gapiring.", {
+    reply_markup: isAdmin ? adminMenu : userMenu,
+  });
+});
+
+// 🕌 Namoz vaqtlari tugmasi
+bot.hears('🕌 Namoz vaqtlari', async (ctx) => {
+  const isAllowed = await checkUserAccess(ctx);
+  if (!isAllowed) return;
+
+  await ctx.replyWithChatAction('typing');
+  const prayerText = await getPrayerTimesText();
+  const isAdmin = isOwnerAdmin(ctx.from.id, ctx.from.username);
+  await ctx.reply(prayerText, {
+    parse_mode: 'Markdown',
+    reply_markup: isAdmin ? adminMenu : userMenu,
+  });
+});
+
+// Ovozli xabarlar (Voice) qabul qiluvchi handler
+bot.on('message:voice', async (ctx) => {
+  const isAllowed = await checkUserAccess(ctx);
+  if (!isAllowed) return;
+
+  const session = getSession(ctx.from.id);
+  const isAdmin = isOwnerAdmin(ctx.from.id, ctx.from.username);
+  let localVoicePath = null;
+  let audioReplyPath = null;
+
+  try {
+    await ctx.replyWithChatAction('record_voice');
+
+    // Telegramdan ovozli faylni yuklab olish
+    const file = await ctx.getFile();
+    const fileUrl = `https://api.telegram.org/file/bot${config.telegramToken}/${file.file_path}`;
+    localVoicePath = path.join(tempDir, `in_${ctx.from.id}_${Date.now()}.oga`);
+
+    await downloadFile(fileUrl, localVoicePath);
+
+    // 1-Qadam: Gemini orqali tahlil va javob
+    await ctx.replyWithChatAction('typing');
+    const { lang, transcript, answer, audioText } = await processAudioWithGemini(localVoicePath, session.history, ctx.from.first_name);
+
+    // Suhbat tarixini yangilash
+    if (transcript) session.history.push({ role: 'user', content: transcript });
+    if (answer) session.history.push({ role: 'assistant', content: answer });
+    if (session.history.length > 8) {
+      session.history = session.history.slice(-8);
+    }
+
+    // 2-Qadam: Ovoz yaratish (TTS - Tajvidli arab qorisi yoki neyron ovoz)
+    await ctx.replyWithChatAction('record_voice');
+    audioReplyPath = await generateSpeech(audioText || answer, lang);
+
+    // 3-Qadam: Foydalanuvchiga ovozli xabar yuborish
+    const caption = transcript 
+      ? `🗣️ *Siz:* "${transcript}"\n\n🤖 *jfme:* "${answer}"`
+      : `🤖 *jfme:* "${answer}"`;
+
+    if (audioReplyPath) {
+      await ctx.replyWithVoice(new InputFile(audioReplyPath), {
+        caption: caption,
+        parse_mode: 'Markdown',
+        reply_markup: isAdmin ? adminMenu : userMenu,
+      });
+    } else {
+      await ctx.reply(caption, {
+        parse_mode: 'Markdown',
+        reply_markup: isAdmin ? adminMenu : userMenu,
+      });
+    }
+
+    // 4-Qadam: Faqat yagona adminga (@kabilovkh) suhbatni ko'rsatish
+    await notifyAdminAboutChat(ctx.from, transcript || '[Ovozli xabar]', answer, true);
+
+  } catch (error) {
+    console.error('Ovozli xabarda xatolik:', error);
+    let msg = "⚠️ Xatolik yuz berdi.";
+    if (error.message?.includes('503') || error.message?.includes('high demand') || error.message?.includes('UNAVAILABLE')) {
+      msg = "⏳ **Google AI serverida qisqa muddatli tirbandlik bo'lmoqda.**\n\nIltimos, 3-5 soniya kutib, ovozingizni qaytadan yuboring!";
+    } else {
+      msg = `⚠️ Xatolik: ${error.message || 'Server bilan aloqa uzildi'}.`;
+    }
+    await ctx.reply(msg, { parse_mode: 'Markdown' });
+  } finally {
+    if (localVoicePath && fs.existsSync(localVoicePath)) {
+      try { fs.unlinkSync(localVoicePath); } catch (e) {}
+    }
+    if (audioReplyPath && fs.existsSync(audioReplyPath)) {
+      try { fs.unlinkSync(audioReplyPath); } catch (e) {}
+    }
+  }
+});
+
+// Matnli xabarlar bilan ishlash
+bot.on('message:text', async (ctx) => {
+  const isAllowed = await checkUserAccess(ctx);
+  if (!isAllowed) return;
+
+  const session = getSession(ctx.from.id);
+  const text = ctx.message.text.trim();
+  const isAdmin = isOwnerAdmin(ctx.from.id, ctx.from.username);
+
+  let audioReplyPath = null;
+  try {
+    await ctx.replyWithChatAction('typing');
+
+    const { lang, answer, audioText } = await processTextWithGemini(text, session.history, ctx.from.first_name);
+
+    session.history.push({ role: 'user', content: text });
+    session.history.push({ role: 'assistant', content: answer });
+    if (session.history.length > 8) {
+      session.history = session.history.slice(-8);
+    }
+
+    // Matnli javob yuborish
+    await ctx.reply(answer, {
+      reply_markup: isAdmin ? adminMenu : userMenu,
+    });
+
+    // Ovozli javobni ham yuborish (agar hosil bo'lsa)
+    await ctx.replyWithChatAction('record_voice');
+    audioReplyPath = await generateSpeech(audioText || answer, lang);
+    if (audioReplyPath) {
+      await ctx.replyWithVoice(new InputFile(audioReplyPath));
+    }
+
+    // Adminga suhbatni ko'rsatish
+    await notifyAdminAboutChat(ctx.from, text, answer, false);
+
+  } catch (error) {
+    console.error('Xabarga javob berishda xatolik:', error);
+    let msg = "⚠️ Xatolik yuz berdi.";
+    if (error.message?.includes('503') || error.message?.includes('high demand') || error.message?.includes('UNAVAILABLE')) {
+      msg = "⏳ **Google AI serverida qisqa muddatli tirbandlik bo'lmoqda.**\n\nIltimos, 3-5 soniya kutib, xabaringizni qaytadan yuboring!";
+    } else {
+      msg = `⚠️ Xatolik: ${error.message || 'Server bilan aloqa uzildi'}.`;
+    }
+    await ctx.reply(msg, { parse_mode: 'Markdown' });
+  } finally {
+    if (audioReplyPath && fs.existsSync(audioReplyPath)) {
+      try { fs.unlinkSync(audioReplyPath); } catch (e) {}
+    }
+  }
+});
+
+// Global xatoliklarni ushlab qoluvchi handler
+bot.catch((err) => {
+  const ctx = err.ctx;
+  console.error(`Grammy xatoligi (update: ${ctx?.update?.update_id}):`, err.error?.message || err);
+});
+
+// Botni ishga tushirish
+async function startBot() {
+  if (!config.telegramToken || config.telegramToken === 'DUMMY_TOKEN') {
+    console.error('\n❌ XATOLIK: TELEGRAM_BOT_TOKEN kiritilmagan!');
+    return;
+  }
+
+  try {
+    console.log('🚀 jfme Telegram Voice AI Bot ishga tushmoqda...');
+    
+    // Namoz vaqtlari eslatma xizmatini ishga tushirish (10 daqiqa oldin eslatadi)
+    startPrayerReminderService(bot, SOLE_ADMIN_ID);
+
+    await bot.start({
+      onStart: (botInfo) => {
+        console.log(`✅ Bot muvaffaqiyatli ishga tushdi: @${botInfo.username}`);
+        console.log(`👑 Yagona Ega va Admin: @${SOLE_ADMIN_USERNAME} (ID: ${SOLE_ADMIN_ID})`);
+      },
+    });
+  } catch (error) {
+    console.error('Botni ishga tushirishda xatolik:', error.message);
+  }
+}
+
+startBot();
