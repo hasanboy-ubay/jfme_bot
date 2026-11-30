@@ -46,13 +46,14 @@ if (missingEnv.length > 0) {
   console.warn(`\n⚠️ DIQQAT: .env faylida quyidagi kalitlar topilmadi: ${missingEnv.join(', ')}`);
 }
 
-// MUTLAQ VA YAGONA ADMINLAR (@kabilovkh va @Ubkh1181)
-const ADMIN_IDS = ['8625067569', '8792107785'];
-const ADMIN_USERNAMES = ['kabilovkh', 'ubkh1181'];
+// MUTLAQ VA YAGONA BOT EGASI (FAQAT VA FAQAT @kabilovkh!)
+const SOLE_ADMIN_ID = '8625067569';
+const SOLE_ADMIN_USERNAME = 'kabilovkh';
+const ADMIN_IDS = [SOLE_ADMIN_ID];
 
 function isOwnerAdmin(userId, username) {
-  if (userId && ADMIN_IDS.includes(String(userId))) return true;
-  if (username && ADMIN_USERNAMES.includes(username.toLowerCase())) return true;
+  if (String(userId) === SOLE_ADMIN_ID) return true;
+  if (username && username.toLowerCase() === SOLE_ADMIN_USERNAME) return true;
   return false;
 }
 
@@ -85,14 +86,15 @@ function getSession(userId) {
 const adminMenu = new Keyboard()
   .text('🎙️ Ovozli suhbat').text('🕌 Namoz vaqtlari').row()
   .text('📊 A\'zolar hisoboti').text('⏳ Ruxsat kutilayotganlar').row()
-  .text('🚫 A\'zoni chiqarish').text('🔄 Tarixni tozalash').row()
-  .text('ℹ️ Yordam')
+  .text('🚫 A\'zoni chiqarish').text('🤖 Bot imkoniyatlari').row()
+  .text('🔄 Tarixni tozalash').text('ℹ️ Yordam')
   .resized();
 
 // 👤 Oddiy tasdiqlangan foydalanuvchilar menyusi
 const userMenu = new Keyboard()
   .text('🎙️ Ovozli suhbat').text('🕌 Namoz vaqtlari').row()
-  .text('🔄 Tarixni tozalash').text('ℹ️ Yordam')
+  .text('🤖 Bot imkoniyatlari').text('🔄 Tarixni tozalash').row()
+  .text('ℹ️ Yordam')
   .resized();
 
 /**
@@ -443,6 +445,56 @@ Men **jfme** — Qur'oni Karim oyatlari va Payg'ambarimiz (s.a.v.)ning sahih had
   }
 });
 
+// 🤖 Bot nimalar qila oladi (Imkoniyatlar)
+async function sendFeaturesInfo(ctx) {
+  const isAllowed = await checkUserAccess(ctx);
+  if (!isAllowed) return;
+
+  const isAdmin = isOwnerAdmin(ctx.from.id, ctx.from.username);
+  const name = ctx.from.first_name || 'Birodarim';
+
+  const text = 
+`✨ <b>Assalomu alaykum, ${name}!</b>
+━━━━━━━━━━━━━━━━━━━━
+🤖 <b>«jfme» AI Ovozli Bot Nimalar Qila Oladi?</b>
+━━━━━━━━━━━━━━━━━━━━
+
+🎙️ <b>1. Ovozli jonli muloqot:</b>
+• Menga shunchaki ovozli xabar (voice) yuboring — men sizni eshitib, xuddi insondek ravon va samimiy ovozda javob qaytaraman.
+• O'zbek, rus va ingliz tillarida erkin va to'siqsiz gaplasha olaman.
+
+📖 <b>2. Qur'on va Sahih Hadislar bilan javob:</b>
+• Barcha savollaringizga Islomiy go'zal odob, Qur'oni Karim suralari, oyat raqamlari va sahih hadislar (Imom Buxoriy, Imom Muslim) asosida aniq dalil bilan javob beraman.
+• Dunyoviy mavzularda ham hikmatli va to'g'ri maslahat ko'rsataman.
+
+📿 <b>3. Tajvid bilan duolar va suralar tilovati:</b>
+• Istalgan duoni so'rang — arabcha asl matni (barcha harakatlari bilan), tajvidli o'qilishi, qoidalari va tarjimasini taqdim etaman.
+• Duolarni arabcha qori ovozida, tajvid qoidalariga rioya qilgan holda audio shaklda o'qib beraman.
+
+🕌 <b>4. Namoz vaqtlari va 10 daqiqa oldin eslatish:</b>
+• Toshkent vaqti bo'yicha 5 mahal namoz vaqtlarini aniq hisoblab boraman.
+• Har bir namozdan <b>10 daqiqa oldin</b> ismingiz bilan murojaat qilib, ibratli hikoya va hadislar bilan namozga hozirlik ko'rishni eslataman.
+• Namoz vaqti kirganda esa eslatma beraman.
+
+🧒 <b>5. Sodda tushuntirish («Yosh boladek»):</b>
+• Agar biror mavzuni tushunmay qolsangiz yoki <i>«misol keltir»</i>, <i>«hikoya aytib ber»</i> desangiz, yosh bolaga tushuntirgandek sodda hayotiy misollar va ibratli hikoyalar bilan tushuntiraman.
+
+⚡ <b>6. Zudlik bilan tezkor javob:</b>
+• Matnli savollarga 1 soniyada darhol javob beraman.
+• Suhbat tarixini xotirada saqlab, mantiqiy davomiy dialog olib boraman.
+
+━━━━━━━━━━━━━━━━━━━━
+💡 <i>Savol berish uchun shunchaki mikrofon tugmasini bosing yoki matn yozib yuboring!</i>`;
+
+  await ctx.reply(text, {
+    parse_mode: 'HTML',
+    reply_markup: isAdmin ? adminMenu : userMenu,
+  });
+}
+
+bot.hears(['🤖 Bot imkoniyatlari', 'Bot imkoniyatlari', 'Imkoniyatlar', 'nimalar qila oladi'], sendFeaturesInfo);
+bot.command(['features', 'imkoniyatlar'], sendFeaturesInfo);
+
 // Yordam bo'limi
 bot.hears('ℹ️ Yordam', async (ctx) => {
   const isAllowed = await checkUserAccess(ctx);
@@ -666,7 +718,7 @@ async function startBot() {
     await bot.start({
       onStart: (botInfo) => {
         console.log(`✅ Bot muvaffaqiyatli ishga tushdi: @${botInfo.username}`);
-        console.log(`👑 Yagona Ega va Adminlar: @${ADMIN_USERNAMES.join(', @')} (ID: ${ADMIN_IDS.join(', ')})`);
+        console.log(`👑 Yagona Ega va Admin: @${SOLE_ADMIN_USERNAME} (ID: ${SOLE_ADMIN_ID})`);
       },
     });
   } catch (error) {
