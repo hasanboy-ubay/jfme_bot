@@ -164,6 +164,22 @@ export async function processTextWithGemini(userText, chatHistory = [], userName
 }
 
 /**
+ * Siyrat va Hadis darslari kabi maxsus matnlar uchun Gemini chaqiruvi
+ */
+export async function askGeminiPlain(prompt, systemInstruction = '') {
+  const ai = getGemini();
+  const response = await callGeminiWithRetry(ai, {
+    model: config.geminiModel,
+    config: {
+      systemInstruction: systemInstruction || "Siz Islomiy ilmlar (Qur'on, Sahih Hadis, Siyrat) bo'yicha bilimdon, aniq va samimiy ustozsiz. Faqat ishonchli manbalarga tayaning.",
+      temperature: 0.7,
+    },
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+  });
+  return (response.text || '').trim();
+}
+
+/**
  * AI javobidan til, transkript, audio matni va to'liq javobni ajratib olish
  */
 function parseAIResponse(rawText, fallbackTranscript = '') {

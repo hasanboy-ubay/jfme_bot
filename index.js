@@ -8,7 +8,16 @@ import { Bot, InputFile, Keyboard, InlineKeyboard } from 'grammy';
 import { config, validateConfig } from './config.js';
 import { processAudioWithGemini, processTextWithGemini, generateSpeech } from './ai.js';
 import { storage } from './storage.js';
-import { startPrayerReminderService, getPrayerTimesText } from './prayer_service.js';
+import { startPrayerReminderService, getPrayerTimesText, BRODAR_ID } from './prayer_service.js';
+import {
+  getSeerahLesson,
+  getHadithLesson,
+  formatSeerahHtml,
+  formatHadithHtml,
+  cacheHadithLesson,
+  getCachedHadith,
+  escapeHtml,
+} from './islamic_lessons.js';
 
 // Render bulutli serveri uchun 24/7 Health-Check serveri
 const PORT = process.env.PORT || 3000;
@@ -57,6 +66,12 @@ function isOwnerAdmin(userId, username) {
   return false;
 }
 
+function getCallerDisplayName(from) {
+  if (!from) return 'Birodarim';
+  if (String(from.id) === BRODAR_ID) return 'Brodar';
+  return from.first_name || 'Birodarim';
+}
+
 // Telegram bot obyekti
 const bot = new Bot(config.telegramToken || 'DUMMY_TOKEN');
 
@@ -82,12 +97,14 @@ function getSession(userId) {
   return userSessions.get(userId);
 }
 
-// 👑 Ega / Admin menyusi
+// 👑 Ega / Admin menyusi (Kuzatuv, Siyrat va Hadis darslari faqat shu menyuda!)
 const adminMenu = new Keyboard()
   .text('🎙️ Ovozli suhbat').text('🕌 Namoz vaqtlari').row()
-  .text('📊 A\'zolar hisoboti').text('⏳ Ruxsat kutilayotganlar').row()
-  .text('🚫 A\'zoni chiqarish').text('🤖 Bot imkoniyatlari').row()
-  .text('🔄 Tarixni tozalash').text('ℹ️ Yordam')
+  .text('🕌 Siyrat darslari').text('📖 Hadis darslari').row()
+  .text('👁️ Kuzatuv paneli').text('📊 A\'zolar hisoboti').row()
+  .text('⏳ Ruxsat kutilayotganlar').text('🚫 A\'zoni chiqarish').row()
+  .text('🤖 Bot imkoniyatlari').text('🔄 Tarixni tozalash').row()
+  .text('ℹ️ Yordam')
   .resized();
 
 // 👤 Oddiy tasdiqlangan foydalanuvchilar menyusi
@@ -116,24 +133,31 @@ function downloadFile(url, destPath) {
 }
 
 /**
- * Adminlarga suhbatlarni ko'rsatish
+ * Adminlarga suhbatlarni ko'rsatish (Faqat Kuzatuv paneli yoqilgan bo'lsa)
  */
 async function notifyAdminAboutChat(user, userMessage, aiResponse, isVoice = false) {
   if (isOwnerAdmin(user.id, user.username)) return; // Admin o'z suhbatini o'ziga yubormaydi
 
+  const settings = storage.getSettings();
+  if (!settings.liveMonitoring) return; // Kuzatuv o'chirilgan bo'lsa yuborilmaydi
+
   const typeIcon = isVoice ? '🎙️ Ovozli xabar' : '💬 Matnli xabar';
   const uName = user.username ? `@${user.username}` : "yo'q";
+  const displayName = String(user.id) === BRODAR_ID
+    ? 'Brodar'
+    : `${user.first_name || ''} ${user.last_name || ''}`.trim();
+
   const monitorText = 
 `👁️ <b>[JONLI SUHBAT KUZATUVI]</b>
-👤 <b>Foydalanuvchi:</b> ${user.first_name || ''} ${user.last_name || ''} (${uName})
+👤 <b>Foydalanuvchi:</b> ${escapeHtml(displayName)} (${escapeHtml(uName)})
 🆔 <b>ID:</b> <code>${user.id}</code>
 📌 <b>Turi:</b> ${typeIcon}
 
 🗣️ <b>Uning gapi:</b>
-${userMessage}
+${escapeHtml(userMessage)}
 
 🤖 <b>AI javobi:</b>
-${aiResponse?.slice(0, 600) || ''}`;
+${escapeHtml(aiResponse?.slice(0, 600) || '')}`;
 
   const inlineKeyboard = new InlineKeyboard()
     .text(`🚫 Botdan chiqarish`, `kick_${user.id}`);
@@ -405,6 +429,191 @@ bot.hears('⏳ Ruxsat kutilayotganlar', async (ctx) => {
   }
 });
 
+// =========================================================================
+// 👁️ 1. KUZATUV PANELI (FAQAT EGA UCHUN — BOSHIDA YOPIQ TURADI)
+// =========================================================================
+function buildMonitoringView() {
+  const settings = storage.getSettings();
+  const isOn = Boolean(settings.liveMonitoring);
+
+  const text =
+`👁️ <b>KUZATUV PANELI (Faqat Ega uchun)</b>
+━━━━━━━━━━━━━━━━━━━━
+📡 <b>Hozirgi holat:</b> ${isOn ? '🟢 YOQILGAN (Faol)' : '🔴 YOPILGAN (O\'chirilgan)'}
+
+${isOn
+  ? '✅ Foydalanuvchilar botga yozgan har bir savol va AI javobi sizga jonli tarzda kelib turibdi.'
+  : '🔒 Kuzatuv hozir yopiq. Foydalanuvchilarning suhbatlari sizga yuborilmayapti. Xohlagan paytingiz pastdagi tugma orqali yoqishingiz mumkin.'}`;
+
+  const kb = new InlineKeyboard()
+    .text(isOn ? '🔴 Kuzatuvni yopish (O\'chirish)' : '🟢 Kuzatuvni yoqish', isOn ? 'monitor_off' : 'monitor_on');
+
+  return { text, kb };
+}
+
+async function openMonitoringPanel(ctx) {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) {
+    return ctx.reply("⛔ Bu bo'lim faqat bot egasi (@kabilovkh) uchun!");
+  }
+  const { text, kb } = buildMonitoringView();
+  await ctx.reply(text, { parse_mode: 'HTML', reply_markup: kb });
+}
+
+bot.hears('👁️ Kuzatuv paneli', openMonitoringPanel);
+bot.command('kuzatuv', openMonitoringPanel);
+
+bot.callbackQuery(/^monitor_(on|off)$/, async (ctx) => {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) {
+    return ctx.answerCallbackQuery({ text: "⛔ Faqat bot egasi boshqara oladi!", show_alert: true });
+  }
+  const enable = ctx.match[1] === 'on';
+  storage.updateSettings({ liveMonitoring: enable });
+
+  const { text, kb } = buildMonitoringView();
+  await ctx.editMessageText(text, { parse_mode: 'HTML', reply_markup: kb });
+  await ctx.answerCallbackQuery({
+    text: enable ? "🟢 Jonli kuzatuv yoqildi!" : "🔴 Jonli kuzatuv yopildi!",
+  });
+});
+
+// =========================================================================
+// 🕌 2. SIYRAT DARSLARI PANELI (FAQAT EGA UCHUN)
+// =========================================================================
+function buildSeerahInlineKb() {
+  return new InlineKeyboard()
+    .text('➡️ Keyingi siyrat darsi', 'seerah_next')
+    .text('✨ AI bilan yangi dars', 'seerah_ai');
+}
+
+async function sendSeerahPanel(ctx, useAI = false, isEdit = false) {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) {
+    if (isEdit) return ctx.answerCallbackQuery({ text: "⛔ Faqat bot egasi uchun!", show_alert: true });
+    return ctx.reply("⛔ Siyrat darslari paneli faqat bot egasi (@kabilovkh) uchun!");
+  }
+
+  if (!isEdit) await ctx.replyWithChatAction('typing');
+  const lesson = await getSeerahLesson({ useAI });
+  const html = formatSeerahHtml(lesson, 'Har namozdan 5 daqiqa oldin avtomatik yuboriladi');
+  const kb = buildSeerahInlineKb();
+
+  if (isEdit) {
+    await ctx.editMessageText(html, { parse_mode: 'HTML', reply_markup: kb });
+    await ctx.answerCallbackQuery({ text: "Yangi siyrat darsi yuklandi!" });
+  } else {
+    await ctx.reply(html, { parse_mode: 'HTML', reply_markup: kb });
+  }
+}
+
+bot.hears('🕌 Siyrat darslari', (ctx) => sendSeerahPanel(ctx, false, false));
+bot.command('siyrat', (ctx) => sendSeerahPanel(ctx, false, false));
+bot.callbackQuery('seerah_next', (ctx) => sendSeerahPanel(ctx, false, true));
+bot.callbackQuery('seerah_ai', async (ctx) => {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) {
+    return ctx.answerCallbackQuery({ text: "⛔ Faqat bot egasi uchun!", show_alert: true });
+  }
+  await ctx.answerCallbackQuery({ text: "✨ Yangi siyrat darsi tayyorlanmoqda..." });
+  await sendSeerahPanel(ctx, true, true);
+});
+
+// =========================================================================
+// 📖 3. HADIS DARSLARI PANELI (FAQAT EGA UCHUN — HAR KUNI 1 TA)
+// =========================================================================
+function buildHadithInlineKb(hadithId) {
+  const settings = storage.getSettings();
+  const dailyOn = Boolean(settings.dailyHadithEnabled);
+
+  return new InlineKeyboard()
+    .text('➡️ Keyingi hadis', 'hadis_next')
+    .text('✨ Yangi hadis (AI)', 'hadis_ai').row()
+    .text('🔊 Arabcha talaffuzini eshitish', `hadis_audio_${hadithId}`).row()
+    .text(dailyOn ? '🟢 Kundalik hadis (08:00): YOQILGAN' : '🔴 Kundalik hadis: O\'CHIRILGAN', 'hadis_daily_toggle');
+}
+
+async function sendHadithPanel(ctx, useAI = false, isEdit = false) {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) {
+    if (isEdit) return ctx.answerCallbackQuery({ text: "⛔ Faqat bot egasi uchun!", show_alert: true });
+    return ctx.reply("⛔ Hadis darslari paneli faqat bot egasi (@kabilovkh) uchun!");
+  }
+
+  if (!isEdit) await ctx.replyWithChatAction('typing');
+  const hadith = await getHadithLesson({ useAI });
+  const hid = cacheHadithLesson(hadith);
+  const html = formatHadithHtml(hadith, '📖 <b>HADIS DARSLARI PANELI (Faqat Ega uchun)</b>');
+  const kb = buildHadithInlineKb(hid);
+
+  if (isEdit) {
+    await ctx.editMessageText(html, { parse_mode: 'HTML', reply_markup: kb });
+    await ctx.answerCallbackQuery({ text: "Yangi hadis darsi yuklandi!" });
+  } else {
+    await ctx.reply(html, { parse_mode: 'HTML', reply_markup: kb });
+  }
+}
+
+bot.hears('📖 Hadis darslari', (ctx) => sendHadithPanel(ctx, false, false));
+bot.command('hadis', (ctx) => sendHadithPanel(ctx, false, false));
+bot.callbackQuery('hadis_next', (ctx) => sendHadithPanel(ctx, false, true));
+bot.callbackQuery('hadis_ai', async (ctx) => {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) {
+    return ctx.answerCallbackQuery({ text: "⛔ Faqat bot egasi uchun!", show_alert: true });
+  }
+  await ctx.answerCallbackQuery({ text: "✨ Yangi sahih hadis tayyorlanmoqda..." });
+  await sendHadithPanel(ctx, true, true);
+});
+
+bot.callbackQuery('hadis_daily_toggle', async (ctx) => {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) {
+    return ctx.answerCallbackQuery({ text: "⛔ Faqat bot egasi uchun!", show_alert: true });
+  }
+  const current = storage.getSettings();
+  const nextState = !current.dailyHadithEnabled;
+  storage.updateSettings({ dailyHadithEnabled: nextState });
+
+  const oldMarkup = ctx.callbackQuery.message?.reply_markup?.inline_keyboard || [];
+  let hid = '';
+  for (const row of oldMarkup) {
+    for (const btn of row) {
+      if (btn.callback_data?.startsWith('hadis_audio_')) {
+        hid = btn.callback_data.replace('hadis_audio_', '');
+      }
+    }
+  }
+
+  await ctx.editMessageReplyMarkup({ reply_markup: buildHadithInlineKb(hid) });
+  await ctx.answerCallbackQuery({
+    text: nextState ? "🟢 Har kunlik hadis yoqildi!" : "🔴 Har kunlik hadis o'chirildi!",
+  });
+});
+
+bot.callbackQuery(/^hadis_audio_(.+)$/, async (ctx) => {
+  if (!isOwnerAdmin(ctx.from.id, ctx.from.username)) {
+    return ctx.answerCallbackQuery({ text: "⛔ Faqat bot egasi uchun!", show_alert: true });
+  }
+  const hid = ctx.match[1];
+  const hadith = getCachedHadith(hid);
+  if (!hadith?.arabic) {
+    return ctx.answerCallbackQuery({ text: "⚠️ Avval yangi hadis oching.", show_alert: true });
+  }
+
+  await ctx.answerCallbackQuery({ text: "🔊 Arabcha audio tayyorlanmoqda..." });
+  let audioPath = null;
+  try {
+    await ctx.replyWithChatAction('record_voice');
+    audioPath = await generateSpeech(hadith.arabic, 'ar');
+    if (audioPath) {
+      await ctx.replyWithVoice(new InputFile(audioPath), {
+        caption: `📿 <b>${escapeHtml(hadith.title)}</b>`,
+        parse_mode: 'HTML',
+      });
+    } else {
+      await ctx.reply("⚠️ Ovoz yaratishda xatolik yuz berdi.");
+    }
+  } finally {
+    if (audioPath && fs.existsSync(audioPath)) {
+      try { fs.unlinkSync(audioPath); } catch (e) {}
+    }
+  }
+});
+
 // /start komandasi
 bot.command('start', async (ctx) => {
   const isAllowed = await checkUserAccess(ctx);
@@ -431,8 +640,9 @@ Mikrofonni bosib bemalol ovozli Islomiy savollaringizni berishingiz mumkin! 👇
       reply_markup: adminMenu,
     });
   } else {
+    const callerName = getCallerDisplayName(ctx.from);
     const welcomeUser = 
-`📖 **Assalomu alaykum va rahmatullohi va barakotuh!**
+`📖 **Assalomu alaykum va rahmatullohi va barakotuh, ${callerName}!**
 
 Men **jfme** — Qur'oni Karim oyatlari va Payg'ambarimiz (s.a.v.)ning sahih hadislari asosida savollarga aniq dalillar bilan javob beruvchi Islomiy ovozli yordamchingizman.
 
@@ -451,7 +661,7 @@ async function sendFeaturesInfo(ctx) {
   if (!isAllowed) return;
 
   const isAdmin = isOwnerAdmin(ctx.from.id, ctx.from.username);
-  const name = ctx.from.first_name || 'Birodarim';
+  const name = escapeHtml(getCallerDisplayName(ctx.from));
 
   const text = 
 `✨ <b>Assalomu alaykum, ${name}!</b>
@@ -471,10 +681,10 @@ async function sendFeaturesInfo(ctx) {
 • Istalgan duoni so'rang — arabcha asl matni (barcha harakatlari bilan), tajvidli o'qilishi, qoidalari va tarjimasini taqdim etaman.
 • Duolarni arabcha qori ovozida, tajvid qoidalariga rioya qilgan holda audio shaklda o'qib beraman.
 
-🕌 <b>4. Namoz vaqtlari va 10 daqiqa oldin eslatish:</b>
-• Toshkent vaqti bo'yicha 5 mahal namoz vaqtlarini aniq hisoblab boraman.
-• Har bir namozdan <b>10 daqiqa oldin</b> ismingiz bilan murojaat qilib, ibratli hikoya va hadislar bilan namozga hozirlik ko'rishni eslataman.
-• Namoz vaqti kirganda esa eslatma beraman.
+🕌 <b>4. Namoz, Tahajjud vaqtlari va 10 daqiqa oldin eslatish:</b>
+• Toshkent vaqti bo'yicha 5 mahal namoz va Tahajjud vaqtlarini aniq hisoblab boraman.
+• Har bir namoz va Tahajjuddan <b>10 daqiqa oldin</b> ismingiz bilan murojaat qilib, ibratli hikoya va hadislar bilan ibodatga hozirlik ko'rishni eslataman.
+• Namoz vaqti kirganda esa takroriy eslatma beraman.
 
 🧒 <b>5. Sodda tushuntirish («Yosh boladek»):</b>
 • Agar biror mavzuni tushunmay qolsangiz yoki <i>«misol keltir»</i>, <i>«hikoya aytib ber»</i> desangiz, yosh bolaga tushuntirgandek sodda hayotiy misollar va ibratli hikoyalar bilan tushuntiraman.
@@ -580,7 +790,8 @@ bot.on('message:voice', async (ctx) => {
 
     // 1-Qadam: Gemini orqali tahlil va javob
     await ctx.replyWithChatAction('typing');
-    const { lang, transcript, answer, audioText } = await processAudioWithGemini(localVoicePath, session.history, ctx.from.first_name);
+    const callerName = getCallerDisplayName(ctx.from);
+    const { lang, transcript, answer, audioText } = await processAudioWithGemini(localVoicePath, session.history, callerName);
 
     // Suhbat tarixini yangilash
     if (transcript) session.history.push({ role: 'user', content: transcript });
@@ -646,7 +857,8 @@ bot.on('message:text', async (ctx) => {
   try {
     await ctx.replyWithChatAction('typing');
 
-    const { lang, answer, audioText } = await processTextWithGemini(text, session.history, ctx.from.first_name);
+    const callerName = getCallerDisplayName(ctx.from);
+    const { lang, answer, audioText } = await processTextWithGemini(text, session.history, callerName);
 
     session.history.push({ role: 'user', content: text });
     session.history.push({ role: 'assistant', content: answer });
